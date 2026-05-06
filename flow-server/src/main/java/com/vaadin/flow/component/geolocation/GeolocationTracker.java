@@ -16,16 +16,14 @@
 package com.vaadin.flow.component.geolocation;
 
 import java.io.Serializable;
-import java.util.UUID;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
 
 import org.jspecify.annotations.Nullable;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import com.vaadin.flow.component.Component;
-import com.vaadin.flow.component.UI;
-import com.vaadin.flow.dom.DomListenerRegistration;
-import com.vaadin.flow.dom.Element;
+import com.vaadin.flow.function.SerializableConsumer;
 import com.vaadin.flow.shared.Registration;
 import com.vaadin.flow.signals.Signal;
 import com.vaadin.flow.signals.local.ValueSignal;
@@ -50,9 +48,6 @@ import com.vaadin.flow.signals.local.ValueSignal;
  */
 public class GeolocationTracker implements Serializable {
 
-    private static final Logger LOGGER = LoggerFactory
-            .getLogger(GeolocationTracker.class);
-
     private final ValueSignal<GeolocationResult> valueSignal = new ValueSignal<>(
             new GeolocationPending());
     private final Signal<GeolocationResult> valueSignalReadOnly = valueSignal
@@ -63,20 +58,21 @@ public class GeolocationTracker implements Serializable {
     private final Signal<Boolean> activeSignalReadOnly = activeSignal
             .asReadonly();
 
-    private final UI ui;
+    private final List<SerializableConsumer<GeolocationPosition>> positionListeners = new ArrayList<>();
+    private final List<SerializableConsumer<GeolocationError>> errorListeners = new ArrayList<>();
+
     private final Component owner;
     private final @Nullable GeolocationOptions options;
-    private final String watchKey = UUID.randomUUID().toString();
+    private final GeolocationClient client;
 
-    private @Nullable DomListenerRegistration positionListener;
-    private @Nullable DomListenerRegistration errorListener;
+    private GeolocationClient.@Nullable WatchHandle handle;
     private @Nullable Registration detachRegistration;
 
-    GeolocationTracker(UI ui, Component owner,
-            @Nullable GeolocationOptions options) {
-        this.ui = ui;
+    GeolocationTracker(Component owner, @Nullable GeolocationOptions options,
+            GeolocationClient client) {
         this.owner = owner;
         this.options = options;
+        this.client = client;
         resume();
     }
 
@@ -123,6 +119,43 @@ public class GeolocationTracker implements Serializable {
     }
 
     /**
+     * Adds a listener pair that is notified on every reading the browser
+     * reports. The listener-based equivalent of subscribing to
+     * {@link #valueSignal()} for callers that prefer plain callbacks over
+     * signals.
+     * <p>
+     * On every successful reading {@code onSuccess} is invoked with the
+     * {@link GeolocationPosition}. If the browser reports an error instead
+     * {@code onError} is invoked with the {@link GeolocationError}. The initial
+     * {@link GeolocationPending} state is never delivered to listeners — they
+     * only see real outcomes, mirroring the W3C
+     * {@code watchPosition(success, error)} pair.
+     * <p>
+     * Listeners survive {@link #stop()} / {@link #resume()} cycles; remove them
+     * via {@link Registration#remove()} on the returned registration. Both
+     * callbacks are invoked on the UI thread.
+     *
+     * @param onSuccess
+     *            invoked with each successful position reading; not
+     *            {@code null}
+     * @param onError
+     *            invoked when the browser reports an error; not {@code null}
+     * @return a registration that removes both listeners when called
+     */
+    public Registration addPositionListener(
+            SerializableConsumer<GeolocationPosition> onSuccess,
+            SerializableConsumer<GeolocationError> onError) {
+        Objects.requireNonNull(onSuccess, "onSuccess listener cannot be null");
+        Objects.requireNonNull(onError, "onError listener cannot be null");
+        positionListeners.add(onSuccess);
+        errorListeners.add(onError);
+        return () -> {
+            positionListeners.remove(onSuccess);
+            errorListeners.remove(onError);
+        };
+    }
+
+    /**
      * Starts, or resumes, the underlying browser watch.
      * <p>
      * Called automatically from the constructor so that a freshly created
@@ -140,26 +173,31 @@ public class GeolocationTracker implements Serializable {
         activeSignal.set(Boolean.TRUE);
         valueSignal.set(new GeolocationPending());
 
-        Element el = owner.getElement();
-
-        positionListener = el
-                .addEventListener("vaadin-geolocation-position",
-                        e -> valueSignal.set(
-                                e.getEventDetail(GeolocationPosition.class)))
-                .addEventDetail().allowInert();
-
-        errorListener = el
-                .addEventListener("vaadin-geolocation-error",
-                        e -> valueSignal
-                                .set(e.getEventDetail(GeolocationError.class)))
-                .addEventDetail().allowInert();
-
-        el.executeJs("window.Vaadin.Flow.geolocation.watch(this, $0, $1)",
-                options, watchKey).then(ignored -> {
-                }, err -> LOGGER.debug(
-                        "Client-side geolocation.watch failed: {}", err));
-
+        handle = client.startWatch(owner, options, this::handleResult);
         detachRegistration = owner.addDetachListener(e -> stop());
+    }
+
+    private void handleResult(GeolocationResult result) {
+        valueSignal.set(result);
+        switch (result) {
+        case GeolocationPosition position -> {
+            for (SerializableConsumer<GeolocationPosition> listener : new ArrayList<>(
+                    positionListeners)) {
+                listener.accept(position);
+            }
+        }
+        case GeolocationError error -> {
+            for (SerializableConsumer<GeolocationError> listener : new ArrayList<>(
+                    errorListeners)) {
+                listener.accept(error);
+            }
+        }
+        case GeolocationPending pending -> {
+            // Intentionally not dispatched to listeners — Pending is the
+            // initial state set by resume(), not an outcome the W3C
+            // watchPosition(success, error) pair would fire.
+        }
+        }
     }
 
     /**
@@ -181,22 +219,24 @@ public class GeolocationTracker implements Serializable {
             return;
         }
         activeSignal.set(Boolean.FALSE);
-
-        if (positionListener != null) {
-            positionListener.remove();
-            positionListener = null;
-        }
-        if (errorListener != null) {
-            errorListener.remove();
-            errorListener = null;
+        if (handle != null) {
+            handle.stop();
+            handle = null;
         }
         if (detachRegistration != null) {
             detachRegistration.remove();
             detachRegistration = null;
         }
-        ui.getPage().executeJs("window.Vaadin.Flow.geolocation.clearWatch($0)",
-                watchKey).then(ignored -> {
-                }, err -> LOGGER.debug(
-                        "Client-side geolocation.clearWatch failed: {}", err));
+    }
+
+    /**
+     * Returns the active watch handle, or {@code null} if the tracker is not
+     * currently active.
+     *
+     * @return the active watch handle, or {@code null} if the tracker has been
+     *         stopped or auto-cancelled
+     */
+    GeolocationClient.@Nullable WatchHandle handle() {
+        return handle;
     }
 }
